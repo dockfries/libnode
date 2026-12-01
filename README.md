@@ -81,6 +81,44 @@ Push tag / Manual input
 - **Windows**: `vcbuild.bat dll release <arch>`
   - v24+ uses `clang-cl` compiler
   - v26+ installs Rust toolchain for V8 Temporal support
+  - v26+ patches `deps/crates/crates.gyp` to add `-lsynchronization` (`Synchronization.lib`) to the
+    link line — the upstream fix from [nodejs/node#67590](https://github.com/nodejs/node/pull/67590).
+    The patch is idempotent and skipped automatically for versions without `deps/crates`.
+
+### Known issue: `undefined symbol: WaitOnAddress` while linking `node_mksnapshot` (v26.x)
+
+Symptom (Windows job, v26.x):
+
+```
+lld-link: error: undefined symbol: __declspec(dllimport) WaitOnAddress
+lld-link: error: undefined symbol: __declspec(dllimport) WakeByAddressSingle
+lld-link: error: undefined symbol: __declspec(dllimport) WakeByAddressAll
+>>> referenced by ... node_crates.lib(std-...)
+```
+
+This is **not** a `windows-2022` runner problem and nothing is missing from the SDK:
+`Synchronization.lib` ships in the Windows SDK (`Windows Kits\10\Lib\<ver>\um\{x64,x86}\`) and is
+present on the runner. The failure is a Node.js/toolchain interaction:
+
+- v26 builds the Temporal Rust crates (`deps/crates`) into the static library `node_crates.lib`.
+- Newer `rustc` implements `std`'s Windows `Mutex`/`RwLock`/`Condvar` with futexes
+  (`WaitOnAddress` & co., exported from `Synchronization.lib`).
+- `node_crates.lib` is a **static** library, so the final link is done by gyp/msbuild + `lld-link`,
+  which never sees rustc's default library list. `crates.gyp` only listed `ntdll` and `userenv`.
+
+Upstream hit exactly this on 2026-11-18 ([issue #67589](https://github.com/nodejs/node/issues/67589))
+when its own CI silently built with a newest `rustc` instead of the pinned one; the fix
+([#67590](https://github.com/nodejs/node/pull/67590), one line: `'-lsynchronization',`) landed on
+`main` on 2026-11-26 and is **not** in `v26.14.0` (nor backported to `v26.x` yet). Builds that use a
+newer `rustc` than Node's pinned CI toolchain therefore fail on a pristine v26.x tarball.
+
+Remedies, in order of preference:
+
+1. Apply the patch (what the script does): add `'-lsynchronization'` to the `OS=="win"` `libraries`
+   list in `deps/crates/crates.gyp`. Pass `-SkipCratesPatch` to `build-windows.ps1` to disable it.
+2. Pin the Rust toolchain to the version Node's own CI uses (`rustup override set 1.86`, see
+   `.github/workflows/coverage-windows.yml`) instead of `rustup update` to latest stable —
+   older `std` does not use the futex implementation.
 
 ## Repository Structure
 

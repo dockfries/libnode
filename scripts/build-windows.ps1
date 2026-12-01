@@ -19,10 +19,15 @@
 .PARAMETER NeedRust
     Switch to install/update Rust toolchain (needed for Node.js >= 26).
 
+.PARAMETER SkipCratesPatch
+    Do not patch deps/crates/crates.gyp to link Synchronization.lib (v26+).
+    Only useful for debugging the upstream link failure.
+
 .EXAMPLE
     .\build-windows.ps1 -Version "22.23.3" -Arch "x64"
     .\build-windows.ps1 -Version "24.21.0" -Arch "x64" -UseClangCL
     .\build-windows.ps1 -Version "22.23.3" -Arch "x86"
+    .\build-windows.ps1 -Version "26.14.0" -Arch "x64" -UseClangCL -NeedRust
 #>
 
 param(
@@ -35,7 +40,9 @@ param(
 
     [switch]$UseClangCL,
 
-    [switch]$NeedRust
+    [switch]$NeedRust,
+
+    [switch]$SkipCratesPatch
 )
 
 $ErrorActionPreference = 'Stop'
@@ -65,6 +72,11 @@ if ($NeedRust) {
         Write-Host "==> Updating Rust toolchain..."
         rustup update
     }
+    # Record the rustc actually used: the Synchronization.lib requirement only
+    # appears once std switched its Windows locks to WaitOnAddress-based futexes.
+    Write-Host "==> Rust toolchain in use:"
+    rustc --version
+    cargo --version
 }
 
 # ── Download and extract source ─────────────────────────────────────
@@ -85,6 +97,49 @@ if (-not (Test-Path $SRC_DIR)) {
         exit 1
     }
 }
+
+# <patch-crates-gyp>
+# ── Patch deps/crates/crates.gyp: link Synchronization.lib ──────────
+# Node >= 26 builds the Temporal Rust crates (deps/crates) into the static
+# library node_crates.lib. Newer rustc implements std's Windows
+# Mutex/RwLock/Condvar with futexes (WaitOnAddress / WakeByAddressSingle /
+# WakeByAddressAll), which are exported by Synchronization.lib (an API-set
+# stub import library shipped in the Windows SDK, um/<arch>/Synchronization.lib).
+#
+# The final link is done by gyp/msbuild + lld-link, which never sees rustc's
+# default library list, so the lib must be on the link line explicitly or
+# node_mksnapshot fails with "undefined symbol: WaitOnAddress".
+# Upstream fix: nodejs/node#67590 (on main since 2026-11-26; not in v26.14.0
+# or the v26.x branch at the time of writing). The patch is idempotent and a
+# no-op for versions without deps/crates (v22/v24).
+$cratesGyp = Join-Path $SRC_DIR 'deps\crates\crates.gyp'
+if ($SkipCratesPatch) {
+    Write-Host "==> -SkipCratesPatch set: leaving deps/crates/crates.gyp unchanged"
+}
+elseif (Test-Path $cratesGyp) {
+    $gypText = [System.IO.File]::ReadAllText($cratesGyp)
+    if ($gypText -match '-lsynchronization') {
+        Write-Host "==> deps/crates/crates.gyp already links synchronization.lib"
+    }
+    elseif ($gypText -match "(?m)^(?<indent>[ \t]*)'-lntdll',") {
+        $indent = $Matches['indent']
+        $nl = if ($gypText.Contains("`r`n")) { "`r`n" } else { "`n" }
+        $gypText = $gypText.Replace(
+            "$indent'-lntdll',",
+            "$indent'-lntdll',$nl$indent'-lsynchronization',")
+        if ($gypText -notmatch '-lsynchronization') {
+            Write-Error "Failed to patch $cratesGyp (no '-lsynchronization' inserted)"
+            exit 1
+        }
+        [System.IO.File]::WriteAllText($cratesGyp, $gypText, (New-Object System.Text.UTF8Encoding($false)))
+        Write-Host "==> Patched deps/crates/crates.gyp to link synchronization.lib (nodejs/node#67590)"
+    }
+    else {
+        Write-Error "Unexpected deps/crates/crates.gyp layout in node-v$Version; cannot add synchronization.lib"
+        exit 1
+    }
+}
+# </patch-crates-gyp>
 
 Push-Location $SRC_DIR
 
